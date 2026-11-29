@@ -227,6 +227,14 @@ pub async fn read_audit(
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
 
+/// Identify the caller's subject and role (dashboard login/session check).
+pub async fn whoami(auth: AdminAuth) -> AppResult<Json<serde_json::Value>> {
+    Ok(Json(serde_json::json!({
+        "subject": auth.claims.sub,
+        "role": auth.claims.role,
+    })))
+}
+
 /// Exchange the bootstrap key for the first executive_admin token.
 pub async fn bootstrap(
     State(state): State<SharedState>,

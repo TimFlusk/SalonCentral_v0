@@ -32,6 +32,7 @@ pub fn router(state: SharedState) -> Router {
             post(admin::rollback),
         )
         .route("/v1/admin/audit", get(admin::read_audit))
+        .route("/v1/admin/whoami", get(admin::whoami))
         .route("/v1/admin/bootstrap", post(admin::bootstrap))
         .route("/v1/admin/tokens", post(admin::mint_admin_token))
         .route("/v1/admin/roles", post(admin::set_role))
