@@ -1631,6 +1631,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "dotenvy",
  "hex",
  "hmac",
  "http-body-util",
