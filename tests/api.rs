@@ -41,8 +41,13 @@ async fn app() -> axum::Router {
         .expect("create test database");
     admin.close().await;
 
+    // Reuse the admin connection string's credentials for the per-test DB.
+    let server = admin_url
+        .rsplit_once('/')
+        .map(|(s, _)| s)
+        .unwrap_or(&admin_url);
     let mut config = test_config(dir.to_str().unwrap());
-    config.database_url = format!("postgres://postgres@localhost:55432/{db_name}");
+    config.database_url = format!("{server}/{db_name}");
     let state = build_state(config).await.expect("state builds");
     router(state)
 }
