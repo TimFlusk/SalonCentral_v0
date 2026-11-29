@@ -1,0 +1,55 @@
+services:
+  db:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: salon
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      POSTGRES_DB: salon_central
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U salon"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://salon:${DB_PASSWORD}@db:5432/salon_central
+      TOKEN_SIGNING_KEY: ${TOKEN_SIGNING_KEY:?set TOKEN_SIGNING_KEY (64 hex chars)}
+      ADMIN_BOOTSTRAP_KEY: ${ADMIN_BOOTSTRAP_KEY:?set ADMIN_BOOTSTRAP_KEY once, then unset}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080}
+      BIND_ADDR: 0.0.0.0:8080
+      DATA_DIR: /app/data
+    ports:
+      - "8080:8080"
+    volumes:
+      - blobdata:/app/data
+
+  # Nightly logical backup to object storage; encryption/upload left as a
+  # deploy-time script (tech spec §8.5: backups encrypted, restore drilled).
+  backup:
+    image: postgres:16-bookworm
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["backup"]
+    environment:
+      PGPASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    entrypoint: |
+      sh -c 'while true; do
+        pg_dump -h db -U salon -Fc salon_central > /backups/salon_central-$$(date +%F).dump 2>>/backups/backup.log;
+        find /backups -name "*.dump" -mtime +30 -delete;
+        sleep 86400;
+      done'
+    volumes:
+      - backups:/backups
+
+volumes:
+  pgdata:
+  blobdata:
+  backups:
