@@ -1,0 +1,3 @@
+[submodule "butterpopagaents"]
+	path = butterpopagaents
+	url = git@github.com:TimFlusk/ButterPopAgents.git
