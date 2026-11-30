@@ -494,3 +494,508 @@ impl RequestExt for axum::http::request::Builder {
             .body(Body::from(value.to_string()))
     }
 }
+
+// --- ops dashboard endpoint tests --------------------------------------------
+
+fn bearer(req: Request<Body>, token: &str) -> Request<Body> {
+    let (mut parts, body) = req.into_parts();
+    parts
+        .headers
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    Request::from_parts(parts, body)
+}
+
+/// Assign a role to a subject and mint a token for it (executive_admin only).
+async fn make_role(app: &axum::Router, exec: &str, subject: &str, role: &str) -> String {
+    let (status, _) = call(
+        app,
+        bearer(
+            post(
+                "/v1/admin/roles",
+                json!({ "subject": subject, "role": role }),
+            ),
+            exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        app,
+        bearer(
+            post("/v1/admin/tokens", json!({ "subject": subject })),
+            exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn designer_role_scoping() {
+    let app = app().await;
+    let exec = bootstrap_admin(&app).await;
+    let designer = make_role(&app, &exec, "des1", "designer").await;
+
+    // The token carries the designer role.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/whoami")
+                .body(Body::empty())
+                .unwrap(),
+            &designer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["role"], "designer");
+
+    // Designers publish to staging.
+    let (status, body) = call(
+        &app,
+        bearer(
+            post(
+                "/v1/admin/manifests",
+                json!({"idempotencyKey": "dk1", "manifest": sample_manifest("d1")}),
+            ),
+            &designer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // …but never to live, never the audit log, never the scan queue or flags.
+    let manifest_row = body["manifestId"].as_str().unwrap().to_string();
+    let promote = Request::post(format!("/v1/admin/manifests/{manifest_row}/promote"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = call(&app, bearer(promote, &designer)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for path in ["/v1/admin/audit", "/v1/admin/uploads"] {
+        let (status, _) = call(
+            &app,
+            bearer(Request::get(path).body(Body::empty()).unwrap(), &designer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::put("/v1/admin/flags/new_pack")
+                .json(&json!({ "enabled": true }))
+                .unwrap(),
+            &designer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Admins can list the scan queue; designers can read manifest state.
+    let admin = make_role(&app, &exec, "ops1", "admin").await;
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/uploads")
+                .body(Body::empty())
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/manifests/state")
+                .body(Body::empty())
+                .unwrap(),
+            &designer,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+async fn publish_as(app: &axum::Router, exec: &str, key: &str, manifest: Value) -> String {
+    let (status, body) = call(
+        app,
+        bearer(
+            post(
+                "/v1/admin/manifests",
+                json!({"idempotencyKey": key, "manifest": manifest}),
+            ),
+            exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    body["manifestId"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn manifest_state_and_diff() {
+    let app = app().await;
+    let exec = bootstrap_admin(&app).await;
+    let m1 = publish_as(&app, &exec, "s1", sample_manifest("v1")).await;
+
+    let mut m2_body = sample_manifest("v2");
+    m2_body["packs"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"packId": "p2", "name": "P2", "items": [], "bundles": []}));
+    let m2 = publish_as(&app, &exec, "s2", m2_body).await;
+
+    // State: staging points at m2, production is still empty.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/manifests/state")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["environments"]["staging"]["id"], m2);
+    assert!(body["environments"]["production"].is_null());
+    assert_eq!(body["manifests"].as_array().unwrap().len(), 2);
+
+    // Diff m1 → m2: pack p2 added; the reverse removes it.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get(format!("/v1/admin/manifests/{m1}/diff/{m2}"))
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let added = &body["packs"]["added"];
+    assert_eq!(added.as_array().unwrap().len(), 1);
+    assert_eq!(added[0]["packId"], "p2");
+    assert_eq!(body["packs"]["removed"].as_array().unwrap().len(), 0);
+    assert_eq!(body["tracks"]["added"].as_array().unwrap().len(), 0);
+
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get(format!("/v1/admin/manifests/{m2}/diff/{m1}"))
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["packs"]["removed"][0]["packId"], "p2");
+
+    // Unknown manifest id → 404.
+    let missing = uuid::Uuid::new_v4();
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::get(format!("/v1/admin/manifests/{missing}/diff/{m1}"))
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn scan_queue_listing_and_quarantine_override() {
+    let app = app().await;
+    let exec = bootstrap_admin(&app).await;
+    let admin = make_role(&app, &exec, "ops-q", "admin").await;
+    let token = register(&app, "dev-queue").await;
+
+    // An upload whose bytes fail validation lands in 'rejected'.
+    let declared = hex::encode([0xCCu8; 32]);
+    let (status, presigned) = call(
+        &app,
+        bearer(
+            post(
+                "/v1/uploads/presign",
+                json!({
+                    "idempotencyKey": "jobQ", "kind": "showcase_clip",
+                    "contentType": "video/mp4", "sizeBytes": 4, "sha256": declared,
+                }),
+            ),
+            &token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload_id = presigned["uploadId"].as_str().unwrap().to_string();
+    let path = presigned["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://testserver");
+    let (status, _) = call(&app, Request::put(path).body(Body::from("junk")).unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::post(format!("/v1/uploads/{upload_id}/complete"))
+                .json(&json!({ "jobId": "jobQ" }))
+                .unwrap(),
+            &token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Admin sees it in the rejected queue; bogus filter rejected.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/uploads?status=rejected")
+                .body(Body::empty())
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let uploads = body["uploads"].as_array().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0]["uploadId"].as_str().unwrap(), upload_id);
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/uploads?status=bogus")
+                .body(Body::empty())
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Override requires a reason.
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::post(format!("/v1/admin/uploads/{upload_id}/quarantine-override"))
+                .json(&json!({ "reason": "  " }))
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid override flips it to clean and lands in the audit log.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::post(format!("/v1/admin/uploads/{upload_id}/quarantine-override"))
+                .json(&json!({ "reason": "human review: false positive" }))
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "clean");
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/uploads?status=clean")
+                .body(Body::empty())
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["uploads"].as_array().unwrap().len(), 1);
+
+    // Overriding a clean upload is a conflict.
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::post(format!("/v1/admin/uploads/{upload_id}/quarantine-override"))
+                .json(&json!({ "reason": "again" }))
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/audit?action=quarantine_override")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["actor"], "ops-q");
+    assert_eq!(
+        entries[0]["after"]["reason"],
+        "human review: false positive"
+    );
+}
+
+#[tokio::test]
+async fn feature_flags_crud() {
+    let app = app().await;
+    let exec = bootstrap_admin(&app).await;
+    let admin = make_role(&app, &exec, "ops-f", "admin").await;
+
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::put("/v1/admin/flags/new_pack_ui")
+                .json(&json!({
+                    "enabled": true,
+                    "rollout": { "percentage": 25, "countries": ["ZA"], "deviceTiers": ["mid"] },
+                }))
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["key"], "new_pack_ui");
+
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/flags").body(Body::empty()).unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let flags = body["flags"].as_array().unwrap();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags[0]["rollout"]["percentage"], 25);
+    assert_eq!(flags[0]["updatedBy"], "ops-f");
+
+    // Bad percentage and bad key rejected.
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::put("/v1/admin/flags/x")
+                .json(&json!({ "enabled": true, "rollout": { "percentage": 101 } }))
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        bearer(
+            Request::put("/v1/admin/flags/badkey!")
+                .json(&json!({ "enabled": true }))
+                .unwrap(),
+            &admin,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Flag changes are audit-logged.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/audit?action=flag_change")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn filtered_audit_query() {
+    let app = app().await;
+    let exec = bootstrap_admin(&app).await;
+    let (status, _) = call(
+        &app,
+        bearer(
+            post(
+                "/v1/admin/manifests",
+                json!({"idempotencyKey": "ak1", "manifest": sample_manifest("a1")}),
+            ),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Filter by action.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/audit?action=publish")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["actor"], "bootstrap");
+
+    // Filter by actor with no matches.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/audit?actor=nobody")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"].as_array().unwrap().len(), 0);
+
+    // Date range: nothing before 2000, everything since.
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/audit?to=2000-01-01T00:00:00Z")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"].as_array().unwrap().len(), 0);
+    let (status, body) = call(
+        &app,
+        bearer(
+            Request::get("/v1/admin/audit?from=2000-01-01T00:00:00Z")
+                .body(Body::empty())
+                .unwrap(),
+            &exec,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body["entries"].as_array().unwrap().is_empty());
+}

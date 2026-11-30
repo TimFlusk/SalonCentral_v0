@@ -32,6 +32,18 @@ pub fn router(state: SharedState) -> Router {
             post(admin::rollback),
         )
         .route("/v1/admin/audit", get(admin::read_audit))
+        .route("/v1/admin/manifests/state", get(admin::manifest_state))
+        .route(
+            "/v1/admin/manifests/{id}/diff/{against}",
+            get(admin::diff_manifests),
+        )
+        .route("/v1/admin/uploads", get(admin::list_uploads))
+        .route(
+            "/v1/admin/uploads/{id}/quarantine-override",
+            post(admin::quarantine_override),
+        )
+        .route("/v1/admin/flags", get(admin::list_flags))
+        .route("/v1/admin/flags/{key}", put(admin::put_flag))
         .route("/v1/admin/whoami", get(admin::whoami))
         .route("/v1/admin/bootstrap", post(admin::bootstrap))
         .route("/v1/admin/tokens", post(admin::mint_admin_token))

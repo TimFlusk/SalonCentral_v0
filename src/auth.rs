@@ -66,9 +66,11 @@ pub struct AdminAuth {
 
 impl AdminAuth {
     pub fn require_role(&self, min: &str) -> AppResult<()> {
+        // designer < admin < executive_admin (OpsDashboard.md §2).
         let rank = |r: &str| match r {
-            "executive_admin" => 2,
-            "admin" => 1,
+            "executive_admin" => 3,
+            "admin" => 2,
+            "designer" => 1,
             _ => 0,
         };
         if rank(&self.claims.role) >= rank(min) {
