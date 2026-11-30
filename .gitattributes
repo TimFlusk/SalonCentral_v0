@@ -1,0 +1,12 @@
+# sqlx records a SHA-384 checksum over migration files' exact bytes;
+# CRLF conversion breaks it (VersionMismatch on startup). Pin LF.
+migrations/** text eol=lf
+
+# Source and docs: LF everywhere for consistency across Windows/macOS/Linux.
+*.rs text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.json text eol=lf

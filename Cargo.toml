@@ -1,3 +1,6 @@
+[workspace]
+members = ["dashboard"]
+
 [package]
 name = "salon_central_v0"
 version = "0.1.0"
